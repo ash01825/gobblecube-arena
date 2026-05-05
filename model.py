@@ -3,51 +3,69 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class CrossingModel(nn.Module):
-    def __init__(self, input_size=15, hidden_size=256, num_layers=2, dropout=0.3):
+class TemporalAttention(nn.Module):
+    def __init__(self, hidden_size):
         super().__init__()
-        # Deeper GRU to capture high-level temporal behavioral features[cite: 3, 4]
-        self.gru = nn.GRU(input_size, hidden_size, num_layers,
-                          batch_first=True, bidirectional=True, dropout=dropout)
-
-        gru_out_size = hidden_size * 2
-        self.attention = nn.Linear(gru_out_size, 1)
-
-        self.shared_mlp = nn.Sequential(
-            nn.Linear(gru_out_size, 256),
-            nn.LayerNorm(256),
-            nn.GELU(),
-            nn.Dropout(dropout)
-        )
-
-        # Two heads: Intent (BCE) and Kinematics (ADE)
-        self.intent_head = nn.Sequential(nn.Linear(256, 128), nn.GELU(), nn.Linear(128, 1))
-        # 4 horizons * 5 predicted steps (initial velocity + 4 accelerations)
-        self.kinematic_head = nn.Sequential(nn.Linear(256, 128), nn.GELU(), nn.Linear(128, 20))
+        self.attn = nn.Linear(hidden_size, 1)
+        self.register_buffer('bias', torch.linspace(-1.0, 2.0, 16).view(1, 16, 1))
 
     def forward(self, x):
-        gru_out, _ = self.gru(x)
-        # Temporal attention mechanism[cite: 3, 7]
-        weights = F.softmax(self.attention(gru_out), dim=1)
-        context = torch.sum(weights * gru_out, dim=1)
-        feat = self.shared_mlp(context)
+        alpha = F.softmax(self.attn(x) + self.bias, dim=1)
+        return torch.sum(alpha * x, dim=1)
 
-        intent_logits = self.intent_head(feat)
-        kin = self.kinematic_head(feat)
 
-        # Cumsum integration logic to ensure smooth trajectories[cite: 7]
-        init_v = kin[:, :4]
-        accels = kin[:, 4:].view(-1, 4, 4)
+class IntentNet(nn.Module):
+    def __init__(self, input_size=15, hidden_size=128, dropout=0.5):
+        super().__init__()
+        self.gru = nn.GRU(input_size, hidden_size, num_layers=1, batch_first=True, bidirectional=True, dropout=0)
+        self.attention = TemporalAttention(hidden_size * 2)
+        self.mlp = nn.Sequential(
+            nn.Linear(hidden_size * 2, 128), nn.LayerNorm(128), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(128, 64), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(64, 1)
+        )
 
-        v1 = init_v + accels[:, 0]
+    def forward(self, x):
+        g_out, _ = self.gru(x)
+        return self.mlp(self.attention(g_out))
+
+
+class TrajectoryNet(nn.Module):
+    def __init__(self, input_size=15, hidden_size=256, dropout=0.2):
+        super().__init__()
+        self.gru = nn.GRU(input_size, hidden_size, num_layers=2, batch_first=True, bidirectional=True, dropout=dropout)
+        self.attention = TemporalAttention(hidden_size * 2)
+        # Conditioned on the 1 Intent Logit
+        self.mlp = nn.Sequential(
+            nn.Linear((hidden_size * 2) + 1, 256), nn.LayerNorm(256), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(256, 16)  # Outputs 16 acceleration parameters
+        )
+
+    def forward(self, x, last_vel_px, i_logits):
+        g_out, _ = self.gru(x)
+        feat = self.attention(g_out)
+
+        # Combine GRU features with Detached Intent Logits (stops backward gradient flow into IntentNet)
+        traj_input = torch.cat([feat, i_logits.detach()], dim=1)
+        accels = self.mlp(traj_input).view(-1, 4, 4) * 0.1
+
+        # Exact Physical Integration from provided starting velocity
+        v1 = last_vel_px + accels[:, 0]
         v2 = v1 + accels[:, 1]
         v3 = v2 + accels[:, 2]
         v4 = v3 + accels[:, 3]
 
-        # Integration into displacement[cite: 7]
-        d1 = v1 * 8.0
-        d2 = d1 + v2 * 7.0
-        d3 = d2 + v3 * 8.0
-        d4 = d3 + v4 * 7.0
+        return torch.stack([v1 * 8, v1 * 8 + v2 * 7, v1 * 8 + v2 * 7 + v3 * 8, v1 * 8 + v2 * 7 + v3 * 8 + v4 * 7],
+                           dim=1).view(-1, 16)
 
-        return intent_logits, torch.stack([d1, d2, d3, d4], dim=1).view(-1, 16)
+
+class CrossingModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.intent_net = IntentNet()
+        self.traj_net = TrajectoryNet()
+
+    def forward(self, x, last_vel_px):
+        i_logits = self.intent_net(x)
+        t_preds = self.traj_net(x, last_vel_px, i_logits)
+        return i_logits, t_preds
