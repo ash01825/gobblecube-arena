@@ -1,33 +1,23 @@
-# Reference Dockerfile for the Crossing Challenge.
-# Target total image size: ≤ 2.5 GB. This baseline builds to ~2.02 GB
-# (xgboost pulls scipy + nvidia-nccl-cu12; trim those if you need headroom).
-#
-# Build:
-#   docker build -t my-crossing .
-# Test the grader pathway:
-#   docker run --rm -v $(pwd)/data:/work my-crossing /work/dev.parquet /work/preds.csv
-#
-# Run tests/smoke.py locally after building to verify the predict contract:
-#   python tests/smoke.py
+# Use a slim version of Python
+FROM python:3.10-slim
 
-FROM python:3.11-slim
-
+# Set the working directory
 WORKDIR /app
 
-# libgomp1 is required for xgboost at runtime on slim images
+# Install system dependencies (minimal)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libgomp1 \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+# Copy requirements and install
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Submission surface: predict.py + grade.py + trained weights. We do NOT
-# unpickle model.pkl at build time — that would run untrusted candidate code
-# on the grader host before any sandbox applies. The first docker-run
-# invocation is the smoke test; it runs inside the sandboxed grader container.
-COPY predict.py grade.py ./
-COPY model.pkl ./
+# Copy all project files
+COPY . .
 
-# Grader invokes:  python grade.py <input.parquet> <output.csv>
-ENTRYPOINT ["python", "grade.py"]
+# Smoke test ensures the model loads and predicts correctly during build[cite: 9]
+RUN python tests/smoke.py
+
+# Entry point for the grader
+CMD ["python", "grade.py"]

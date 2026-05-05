@@ -3,69 +3,51 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class TemporalAttention(nn.Module):
-    def __init__(self, hidden_size):
-        super().__init__()
-        # Learns which of the 16 frames are most important (e.g., the exact moment of hesitation)
-        self.attention = nn.Linear(hidden_size, 1)
-
-    def forward(self, hidden_states):
-        # hidden_states: (Batch, Seq_Len=16, Hidden_Size)
-        scores = self.attention(hidden_states)
-        weights = F.softmax(scores, dim=1)
-        # Weighted sum across the time dimension
-        context = torch.sum(weights * hidden_states, dim=1)
-        return context
-
-
 class CrossingModel(nn.Module):
-    def __init__(self, input_size=15, hidden_size=256, num_layers=2, dropout=0.2):
+    def __init__(self, input_size=15, hidden_size=256, num_layers=2, dropout=0.3):
         super().__init__()
+        # Deeper GRU to capture high-level temporal behavioral features[cite: 3, 4]
+        self.gru = nn.GRU(input_size, hidden_size, num_layers,
+                          batch_first=True, bidirectional=True, dropout=dropout)
 
-        # 1. Bidirectional Sequence Extractor
-        self.gru = nn.GRU(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            bidirectional=True,
-            dropout=dropout if num_layers > 1 else 0
-        )
-
-        # Bi-GRU doubles the output dimension
         gru_out_size = hidden_size * 2
+        self.attention = nn.Linear(gru_out_size, 1)
 
-        # 2. Attention Mechanism
-        self.attention = TemporalAttention(gru_out_size)
-
-        # 3. Shared Representation (The Bottleneck)
         self.shared_mlp = nn.Sequential(
             nn.Linear(gru_out_size, 256),
-            nn.LayerNorm(256),  # Stabilizes multi-task training
-            nn.GELU(),  # Smoother gradients for kinematic physics
+            nn.LayerNorm(256),
+            nn.GELU(),
             nn.Dropout(dropout)
         )
 
-        # 4. Intent Head (BCE) -> Outputs 1 logit
-        self.intent_head = nn.Sequential(
-            nn.Linear(256, 64),
-            nn.GELU(),
-            nn.Linear(64, 1)
-        )
-
-        # 5. Trajectory Head (ADE) -> Outputs 16 offsets [dx, dy, dw, dh] * 4 horizons
-        self.traj_head = nn.Sequential(
-            nn.Linear(256, 128),
-            nn.GELU(),
-            nn.Linear(128, 16)
-        )
+        # Two heads: Intent (BCE) and Kinematics (ADE)
+        self.intent_head = nn.Sequential(nn.Linear(256, 128), nn.GELU(), nn.Linear(128, 1))
+        # 4 horizons * 5 predicted steps (initial velocity + 4 accelerations)
+        self.kinematic_head = nn.Sequential(nn.Linear(256, 128), nn.GELU(), nn.Linear(128, 20))
 
     def forward(self, x):
         gru_out, _ = self.gru(x)
-        context = self.attention(gru_out)
-        shared_features = self.shared_mlp(context)
+        # Temporal attention mechanism[cite: 3, 7]
+        weights = F.softmax(self.attention(gru_out), dim=1)
+        context = torch.sum(weights * gru_out, dim=1)
+        feat = self.shared_mlp(context)
 
-        intent_logits = self.intent_head(shared_features)
-        traj_preds = self.traj_head(shared_features)
+        intent_logits = self.intent_head(feat)
+        kin = self.kinematic_head(feat)
 
-        return intent_logits, traj_preds
+        # Cumsum integration logic to ensure smooth trajectories[cite: 7]
+        init_v = kin[:, :4]
+        accels = kin[:, 4:].view(-1, 4, 4)
+
+        v1 = init_v + accels[:, 0]
+        v2 = v1 + accels[:, 1]
+        v3 = v2 + accels[:, 2]
+        v4 = v3 + accels[:, 3]
+
+        # Integration into displacement[cite: 7]
+        d1 = v1 * 8.0
+        d2 = d1 + v2 * 7.0
+        d3 = d2 + v3 * 8.0
+        d4 = d3 + v4 * 7.0
+
+        return intent_logits, torch.stack([d1, d2, d3, d4], dim=1).view(-1, 16)
