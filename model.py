@@ -1,12 +1,17 @@
 import torch
 import torch.nn as nn
 
-
 class PureCumSumGRU(nn.Module):
-    def __init__(self, input_size=15, hidden_size=128, dropout=0.3):
+    def __init__(self, input_size=15, hidden_size=128, dropout=0.20):
         super().__init__()
-        self.gru = nn.GRU(input_size, hidden_size, num_layers=2, batch_first=True, bidirectional=True, dropout=dropout)
-
+        self.gru = nn.GRU(
+            input_size, 
+            hidden_size, 
+            num_layers=2, 
+            batch_first=True, 
+            bidirectional=True, 
+            dropout=dropout
+        )
         self.traj_head = nn.Sequential(
             nn.Linear(hidden_size * 2, 64),
             nn.LayerNorm(64),
@@ -21,13 +26,11 @@ class PureCumSumGRU(nn.Module):
 
         dv = self.traj_head(last_hidden).view(-1, 4, 4) * 0.1
 
-        # Cumulative Sum Physics
         v1 = last_vel_px + dv[:, 0]
         v2 = v1 + dv[:, 1]
         v3 = v2 + dv[:, 2]
         v4 = v3 + dv[:, 3]
 
-        # Integration into pixels
         p1 = v1 * 8.0
         p2 = p1 + (v2 * 7.0)
         p3 = p2 + (v3 * 8.0)

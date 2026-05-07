@@ -1,157 +1,233 @@
 import os
-import sys
-
-# 1. THE ABSOLUTE FIRST THING: Fix the OpenMP conflict
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-
-# 2. Tell Python where your files are
-script_dir = os.path.dirname(os.path.abspath(__file__))
-if script_dir not in sys.path:
-    sys.path.append(script_dir)
-
-# 3. Load Data libraries BEFORE Torch
-import pandas as pd
+import gc
+import random
 import numpy as np
-from dataset import OptimizedCrossingDataset
-
-# 4. NOW load Torch
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from pathlib import Path
-import time
+import xgboost as xgb
+from catboost import CatBoostClassifier, CatBoostRegressor
+from sklearn.metrics import log_loss
 
-# 5. Load your model
-from model import CrossingModel
+# Handle thread collisions for openmp 
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
+from dataset import OptimizedCrossingDataset, extract_enhanced_features
+from model import PureCumSumGRU
 
-class CrossingChallengeLoss(nn.Module):
-    def __init__(self, alpha=0.25, gamma=2.0, traj_weight=2.0):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.traj_weight = traj_weight
-        self.smooth_l1 = nn.SmoothL1Loss(reduction='none')
-        self.register_buffer('horizon_weights', torch.tensor([1.0, 0.8, 0.5, 0.2], dtype=torch.float32))
+def set_seed(seed):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
-    def forward(self, intent_logits, traj_preds, intent_targets, traj_targets):
-        # Intent (Focal Loss)
-        bce_loss = F.binary_cross_entropy_with_logits(intent_logits, intent_targets, reduction='none')
-        pt = torch.exp(-bce_loss)
-        focal_weight = (1 - pt) ** self.gamma
-        alpha_t = self.alpha * intent_targets + (1 - self.alpha) * (1 - intent_targets)
-        focal_loss = (alpha_t * focal_weight * bce_loss).mean()
+def get_device():
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
 
-        # Trajectory (Huber Loss)
-        traj_preds_reshaped = traj_preds.view(-1, 4, 4)
-        traj_targets_reshaped = traj_targets.view(-1, 4, 4)
-        raw_traj_loss = self.smooth_l1(traj_preds_reshaped, traj_targets_reshaped)
-        horizon_loss = raw_traj_loss.mean(dim=-1)
-        weighted_horizon_loss = horizon_loss * self.horizon_weights
-        traj_loss = weighted_horizon_loss.mean()
+def main():
+    os.makedirs("checkpoints", exist_ok=True)
+    device = get_device()
+    print(f"Executing on: {device}")
 
-        return focal_loss + (self.traj_weight * traj_loss), focal_loss, traj_loss
+    BCE_FLOOR, ADE_FLOOR = 0.2488, 49.80
 
+    print("Loading datasets...")
+    ds = OptimizedCrossingDataset("data/train_fixed.parquet")
+    dev_ds = OptimizedCrossingDataset("data/dev.parquet", is_train=False, stats=ds.get_stats())
 
-def train():
-    print("Loading Train Set (CPU RAM)...")
-    train_dataset = OptimizedCrossingDataset("data/train.parquet", is_train=True)
-    train_stats = train_dataset.get_stats()
+    X_tr = np.ascontiguousarray(extract_enhanced_features(ds.X))
+    X_dv = np.ascontiguousarray(extract_enhanced_features(dev_ds.X))
+    y_tr_int = ds.y_intent.numpy().flatten()
+    y_dv_int = dev_ds.y_intent.numpy().flatten()
+    y_tr_trj = ds.y_traj.numpy()
+    y_dv_trj = dev_ds.y_traj.numpy()
 
-    print("Loading Dev Set (CPU RAM - Frozen Stats)...")
-    dev_dataset = OptimizedCrossingDataset("data/dev.parquet", is_train=False, stats=train_stats)
+    # --- Phase 1: Intent Classifiers ---
+    print("Training intent classifiers...")
+    
+    cb_i = CatBoostClassifier(
+        iterations=1500, 
+        learning_rate=0.03, 
+        depth=6, 
+        l2_leaf_reg=3, 
+        verbose=0, 
+        random_seed=42
+    )
+    cb_i.fit(X_tr, y_tr_int, eval_set=(X_dv, y_dv_int), early_stopping_rounds=100)
+    cb_i.save_model("checkpoints/cb_intent_oracle.cbm")
+    
+    cb_probs_tr = cb_i.predict_proba(X_tr)[:, 1]
+    cb_probs_dv = cb_i.predict_proba(X_dv)[:, 1]
 
-    # NOW initialize the GPU
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Igniting Engine on: {device}")
+    xgb_i = xgb.XGBClassifier(
+        n_estimators=1500,
+        learning_rate=0.03,
+        max_depth=6,
+        n_jobs=1,
+        random_state=42,
+        early_stopping_rounds=100
+    )
+    xgb_i.fit(X_tr, y_tr_int, eval_set=[(X_dv, y_dv_int)], verbose=False)
+    
+    xgb_probs_tr = xgb_i.predict_proba(X_tr)[:, 1]
+    xgb_probs_dv = xgb_i.predict_proba(X_dv)[:, 1]
 
-    # num_workers=0 prevents multiprocessing crashes
-    # In train.py
-    train_loader = DataLoader(train_dataset, batch_size=1024, shuffle=True, num_workers=0)
-    dev_loader = DataLoader(dev_dataset, batch_size=1024, shuffle=False, num_workers=0)
+    # Find optimal blend for intent
+    best_intent_bce, best_w_int = float('inf'), 0.0
+    for w in np.linspace(0.0, 1.0, 101):
+        blend = (w * cb_probs_dv) + ((1 - w) * xgb_probs_dv)
+        bce = log_loss(y_dv_int, blend)
+        if bce < best_intent_bce:
+            best_intent_bce = bce
+            best_w_int = w
 
-    model = CrossingModel().to(device)
-    # torch.compile(model) <-- Commented out for absolute stability
+    print(f"Ensemble BCE: {best_intent_bce:.4f} (CatBoost: {best_w_int:.2f})")
 
-    criterion = CrossingChallengeLoss().to(device)
-    # In train.py
-    optimizer = optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)  # Dropped from 2e-3
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3)
+    # Inject intent into trajectory features
+    final_intent_tr = (best_w_int * cb_probs_tr) + ((1 - best_w_int) * xgb_probs_tr)
+    final_intent_dv = (best_w_int * cb_probs_dv) + ((1 - best_w_int) * xgb_probs_dv)
 
-    epochs = 100
-    best_dev_loss = float('inf')
-    patience_counter = 0
-    patience_limit = 15
-    model_path = Path("model_weights.pth")
+    X_tr_traj = np.hstack([X_tr, final_intent_tr[:, None]])
+    X_dv_traj = np.hstack([X_dv, final_intent_dv[:, None]])
 
-    print("\nStarting Training...")
-    for epoch in range(epochs):
-        t0 = time.time()
+    print("Training trajectory regressor...")
+    cb_t = CatBoostRegressor(
+        iterations=1000, 
+        learning_rate=0.05, 
+        depth=6, 
+        loss_function='MultiRMSE', 
+        verbose=0,
+        random_seed=42
+    )
+    cb_t.fit(X_tr_traj, y_tr_trj, eval_set=(X_dv_traj, y_dv_trj), early_stopping_rounds=100)
+    tree_traj_preds = cb_t.predict(X_dv_traj)
+    cb_t.save_model("checkpoints/cb_traj_oracle.cbm")
+    
+    gc.collect()
 
-        # --- TRAIN PASS ---
-        model.train()
-        train_loss, train_focal, train_traj = 0.0, 0.0, 0.0
+    # --- Phase 2: Sequence Model (GRU) ---
+    print("\nTraining GRU models...")
+    loader = DataLoader(ds, batch_size=256, shuffle=True, num_workers=0)
+    
+    # DO NOT shuffle or use num_workers > 0 for dev loader to maintain exact order
+    dev_loader = DataLoader(dev_ds, batch_size=256, shuffle=False, num_workers=0)
 
-        for X, y_intent, y_traj in train_loader:
-            # Safely move batch to GPU here
-            X, y_intent, y_traj = X.to(device), y_intent.to(device), y_traj.to(device)
+    huber_loss = nn.HuberLoss(delta=10.0, reduction='none')
+    h_weights = torch.tensor([1.0, 1.0, 1.5, 2.0]).view(1, 4, 1).to(device)
 
-            optimizer.zero_grad(set_to_none=True)
+    all_gru_preds = []
+    seeds = [42, 123, 456]
 
-            # Autocast enables the RTX 4090 Tensor Cores
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                intent_logits, traj_preds = model(X)
-                loss, f_loss, t_loss = criterion(intent_logits, traj_preds, y_intent, y_traj)
+    for seed in seeds:
+        print(f"Training seed {seed}...")
+        set_seed(seed)
+        model = PureCumSumGRU(input_size=15).to(device)
+        optimizer = optim.AdamW(model.parameters(), lr=8e-4, weight_decay=0.02)
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3)
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+        best_gru_ade, best_preds_for_seed = float('inf'), None
 
-            train_loss += loss.item()
-            train_focal += f_loss.item()
-            train_traj += t_loss.item()
+        for epoch in range(25):
+            model.train()
+            for x, yi, yt, vel in loader:
+                x, yt, vel = x.to(device), yt.to(device), vel.to(device)
 
-        train_loss /= len(train_loader)
+                # simple data augmentation
+                if np.random.rand() < 0.25:
+                    lam = np.random.beta(0.4, 0.4)
+                    idx = torch.randperm(x.size(0)).to(device)
+                    x = lam * x + (1 - lam) * x[idx]
+                    yt = lam * yt + (1 - lam) * yt[idx]
+                    vel = lam * vel + (1 - lam) * vel[idx]
 
-        # --- DEV PASS ---
-        model.eval()
-        dev_loss, dev_focal, dev_traj = 0.0, 0.0, 0.0
+                optimizer.zero_grad(set_to_none=True)
+                ot = model(x, vel)
 
-        with torch.no_grad():
-            for X, y_intent, y_traj in dev_loader:
-                X, y_intent, y_traj = X.to(device), y_intent.to(device), y_traj.to(device)
+                if epoch < 10:
+                    loss = (huber_loss(ot.view(-1, 4, 4), yt.view(-1, 4, 4)) * h_weights).mean()
+                else:
+                    p_c, t_c = ot.view(-1, 4, 4)[:, :, :2], yt.view(-1, 4, 4)[:, :, :2]
+                    loss = (torch.norm(p_c - t_c, dim=2) * h_weights.squeeze(2)).mean()
 
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    intent_logits, traj_preds = model(X)
-                    loss, f_loss, t_loss = criterion(intent_logits, traj_preds, y_intent, y_traj)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
 
-                dev_loss += loss.item()
-                dev_focal += f_loss.item()
-                dev_traj += t_loss.item()
+            model.eval()
+            dev_ade = 0.0
+            preds_list = []
+            
+            with torch.no_grad():
+                for x_d, yi_d, yt_d, vel_d in dev_loader:
+                    x_d, yt_d, vel_d = x_d.to(device), yt_d.to(device), vel_d.to(device)
+                    ot = model(x_d, vel_d)
+                    preds_list.append(ot.cpu().numpy())
+                    p_c_t, t_c_t = ot.view(-1, 4, 4)[:, :, :2], yt_d.view(-1, 4, 4)[:, :, :2]
+                    dev_ade += torch.norm(p_c_t - t_c_t, dim=2).mean().item()
 
-        dev_loss /= len(dev_loader)
-        scheduler.step(dev_loss)
+            dev_ade /= len(dev_loader)
+            scheduler.step(dev_ade)
 
-        epoch_time = time.time() - t0
-        print(f"Epoch {epoch + 1:03d} | Time: {epoch_time:.2f}s | "
-              f"Train Loss: {train_loss:.4f} | Dev Loss: {dev_loss:.4f} "
-              f"(Focal: {dev_focal / len(dev_loader):.4f}, Traj: {dev_traj / len(dev_loader):.4f})")
+            if dev_ade < best_gru_ade:
+                best_gru_ade = dev_ade
+                best_preds_for_seed = np.concatenate(preds_list, axis=0)
+                torch.save(
+                    {'model_state_dict': model.state_dict(), 'stats': ds.get_stats()},
+                    f"checkpoints/gru_seed_{seed}.pth"
+                )
 
-        if dev_loss < best_dev_loss:
-            best_dev_loss = dev_loss
-            patience_counter = 0
-            torch.save({
-                'model_state_dict': model.state_dict(),
-                'normalization_stats': train_stats
-            }, model_path)
-        else:
-            patience_counter += 1
-            if patience_counter >= patience_limit:
-                print(f"\nEarly stopping! No improvement for {patience_limit} epochs.")
-                break
+        print(f"Seed {seed} best ADE: {best_gru_ade:.2f}")
+        all_gru_preds.append(best_preds_for_seed)
 
+    ensembled_gru_preds = np.mean(all_gru_preds, axis=0)
+
+    # --- Phase 3: Horizon Blending ---
+    print("\nOptimizing horizon blending weights...")
+    t_targets = y_dv_trj.reshape(-1, 4, 4)[:, :, :2]
+    p_gru = ensembled_gru_preds.reshape(-1, 4, 4)[:, :, :2]
+    p_tree = tree_traj_preds.reshape(-1, 4, 4)[:, :, :2]
+
+    # Ensure arrays match the exact validation target size
+    assert p_gru.shape == t_targets.shape, f"GRU preds shape mismatch: {p_gru.shape} != {t_targets.shape}"
+    assert p_tree.shape == t_targets.shape, f"Tree preds shape mismatch: {p_tree.shape} != {t_targets.shape}"
+
+    best_weights = []
+    total_ade = 0.0
+
+    for horizon in range(4):
+        best_h_ade = float('inf')
+        best_w = 0.0
+
+        gru_h = p_gru[:, horizon:horizon + 1, :]
+        tree_h = p_tree[:, horizon:horizon + 1, :]
+        targ_h = t_targets[:, horizon:horizon + 1, :]
+
+        for w in np.linspace(0.0, 1.0, 1001):
+            blend_h = (w * gru_h) + ((1 - w) * tree_h)
+            ade_h = np.linalg.norm(blend_h - targ_h, axis=2).mean()
+
+            if ade_h < best_h_ade:
+                best_h_ade = ade_h
+                best_w = w
+
+        best_weights.append(best_w)
+        total_ade += best_h_ade
+        print(f"Horizon {horizon + 1} optimal weight: {best_w:.3f} (ADE: {best_h_ade:.2f})")
+
+    best_blend_ade = total_ade / 4.0
+    score = 0.5 * (best_intent_bce / BCE_FLOOR) + 0.5 * (best_blend_ade / ADE_FLOOR)
+    
+    print(f"\nFinal Score: {score:.4f} (BCE: {best_intent_bce:.4f}, ADE: {best_blend_ade:.2f})")
+
+    with open("checkpoints/hyperparameters.txt", "w") as f:
+        for i, w in enumerate(best_weights):
+            f.write(f"h{i + 1}_weight:{w}\n")
 
 if __name__ == "__main__":
-    train()
+    main()

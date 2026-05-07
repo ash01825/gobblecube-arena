@@ -138,7 +138,7 @@ def run(input_path: Path, output_path: Path | None, sample_n: int | None = None)
 
 def main(argv: list[str]) -> None:
     if len(argv) == 1:
-        run(DATA / "dev.parquet", None, sample_n=5000)
+        run(DATA / "dev.parquet", None, sample_n=None)
     elif len(argv) == 3:
         run(Path(argv[1]), Path(argv[2]))
     else:

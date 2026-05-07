@@ -1,0 +1,4 @@
+h1_weight:0.421
+h2_weight:0.631
+h3_weight:0.792
+h4_weight:0.812
