@@ -1,0 +1,8 @@
+pandas>=2.0,<3
+numpy>=1.24,<2
+pyarrow>=14,<16
+catboost
+xgboost
+scikit-learn
+torch
+tqdm
